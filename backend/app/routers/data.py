@@ -1341,7 +1341,7 @@ def _parse_wash_file(fn, content):
                         if re.sub(r"\s+", "", nm).lower() in hn:
                             return i
                 return -1
-            pi = col("phone", "手机号")
+            pi = col("phone", "手机号", "手机")
             ni = col("name", "姓名")
             pri = col("province", "省")
             ci = col("city", "市")
@@ -1372,7 +1372,7 @@ def _parse_wash_file(fn, content):
                         if re.sub(r"\s+", "", nm).lower() in hn:
                             return i
                 return -1
-            pi = col("phone", "手机号")
+            pi = col("phone", "手机号", "手机")
             ni = col("name", "姓名")
             pri = col("province", "省")
             ci = col("city", "市")
@@ -1476,7 +1476,7 @@ def _map_wash_row(header, values):
         sv = None if v is None else str(v).strip()
         if not sv:
             continue
-        if "手机号" in hn:
+        if "手机号" in hn or hn == "手机":
             row["phone"] = sv
         elif "姓名" in hn:
             row["name"] = sv
