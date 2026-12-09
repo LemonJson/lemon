@@ -530,7 +530,7 @@ def _next_order_no(db, order_date=None):
 
 
 def _gen_new_task_id(db, order_date, channel_name, operator_name, province, city, excl_city):
-    """甲方=新 时自动生成工单号：147-{前缀}-{mmdd}-LM{mmdd}{四位顺序号}
+    """甲方=新 时自动生成工单号：146-{前缀}-{mmdd}-LM{mmdd}{四位顺序号}
     前缀规则：106→kz，小程序→xcx，dpi(省份/全国)→yd/ltd/dxdpi，dpi(地市/排除地市)→移动/联通/电信dpi
     """
     d = order_date or date.today()
@@ -563,7 +563,7 @@ def _gen_new_task_id(db, order_date, channel_name, operator_name, province, city
         mid = op_map.get(op) or (op + "dpi" if op else "dpi")
     else:
         return None
-    return f"147-{mid}-{mmdd}-LM{mmdd}{seq}"
+    return f"146-{mid}-{mmdd}-LM{mmdd}{seq}"
 
 
 ACTIVE_STATUSES = ("未提", "在执", "改单")
