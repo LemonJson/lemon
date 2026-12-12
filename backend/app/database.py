@@ -22,6 +22,10 @@ if DATABASE_URL.startswith("sqlite"):
         cur.execute("PRAGMA journal_mode=WAL")
         cur.execute("PRAGMA synchronous=NORMAL")
         cur.execute("PRAGMA busy_timeout=30000")
+        # 大表聚合优化：临时表放内存、加大页缓存、内存映射减少磁盘读
+        cur.execute("PRAGMA temp_store=MEMORY")
+        cur.execute("PRAGMA cache_size=-65536")      # 64MB / 连接
+        cur.execute("PRAGMA mmap_size=536870912")    # 512MB
         cur.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

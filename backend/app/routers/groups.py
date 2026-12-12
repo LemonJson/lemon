@@ -6,25 +6,27 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, insert
 from sqlalchemy.orm import Session
 
-from ..database import get_db
-from ..deps import get_current_user
-from ..models import GroupConfig, Order, DailyData, Alert, Customer, SysConfig
+from ..database import get_db, SessionLocal
+from ..deps import get_current_user, require_admin
+from ..models import GroupConfig, Order, DailyData, DailyGroupStat, Alert, Customer, SysConfig
 from ..pagination import paginate, ok_page
 
 router = APIRouter(prefix="/api/groups", tags=["groups"])
 
-# 小组日活统计缓存（daily_data 行数大，聚合慢；缓存 5 分钟，数据变化时由停单/复提/导入日活等接口主动失效）
-_ACTIVE_DAILY_TTL = 300.0
-_active_daily_cache = {"ts": 0.0, "total_by_g": {}, "days_by_g": {}}
-_active_daily_lock = threading.Lock()
+# 小组日活统计缓存：汇总表查询很轻，缓存只做短时防抖；
+# 采用 stale-while-revalidate，请求永远返回旧值、后台刷新，不再持锁同步计算。
+_STAT_TTL = 30.0
+_stat_cache = {}  # key -> {"ts", "total_by_g", "days_by_g", "refreshing"}
+_stat_cache_lock = threading.Lock()
 
 
 def _invalidate_group_cache():
     """停单/复提/删除订单/新增/编辑/导入日活后，清除小组日活统计缓存"""
-    _active_daily_cache["ts"] = 0.0
+    with _stat_cache_lock:
+        _stat_cache.clear()
 
 
 def _user_label(user):
@@ -75,55 +77,147 @@ def _should_warn(limit, total, avg, base_total=0, days=0):
     return (limit + base_total - total) <= (days + 1) * avg
 
 
-def _active_daily_totals(db):
-    """各小组名「当前有效订单（未提/在执）」的日活数与去重天数（先按订单过滤 task_id 再聚合；结果缓存 30 秒）"""
+def _group_stat_built(db):
+    """汇总表是否已完成首次全量构建"""
+    cfg = db.query(SysConfig).filter(SysConfig.key == "daily_group_stat_built").first()
+    return bool(cfg and str(cfg.value) == "1")
+
+
+def _mark_group_stat_built(db):
+    cfg = db.query(SysConfig).filter(SysConfig.key == "daily_group_stat_built").first()
+    if cfg:
+        cfg.value = "1"
+    else:
+        db.add(SysConfig(key="daily_group_stat_built", value="1"))
+    db.commit()
+
+
+def _active_tasks_subquery(db):
+    """当前有效订单（未提/在执）的 task_id 子查询"""
+    return db.query(Order.task_id).filter(
+        Order.status.in_(("未提", "在执")), Order.deleted_at.is_(None),
+        Order.task_id.isnot(None), Order.task_id != "").subquery()
+
+
+def _rebuild_group_stat(db, dates):
+    """按日期重建小组汇总表（幂等，供导入/删除/编辑/对账调用）。返回写入行数。"""
+    ds = sorted({d for d in (dates or []) if d})
+    if not ds:
+        return 0
+    total = 0
+    for d in ds:
+        db.query(DailyGroupStat).filter(DailyGroupStat.biz_date == d).delete(synchronize_session=False)
+        rows = db.query(DailyData.task_id, DailyData.group_name, func.count(DailyData.id)) \
+            .filter(DailyData.biz_date == d,
+                    DailyData.task_id.isnot(None), DailyData.task_id != "",
+                    DailyData.group_name.isnot(None), DailyData.group_name != "") \
+            .group_by(DailyData.task_id, DailyData.group_name).all()
+        if rows:
+            db.execute(insert(DailyGroupStat), [
+                {"biz_date": d, "task_id": t, "group_name": g, "cnt": int(c)} for t, g, c in rows])
+            total += len(rows)
+    return total
+
+
+def _summary_totals(db, names=None, start=None):
+    """汇总表口径统计（等价旧查询）：当前在执 task_id 的日活数/去重天数，按小组分组"""
+    active = _active_tasks_subquery(db)
+    q = db.query(DailyGroupStat.group_name, func.sum(DailyGroupStat.cnt),
+                 func.count(func.distinct(DailyGroupStat.biz_date))) \
+        .join(active, DailyGroupStat.task_id == active.c.task_id) \
+        .filter(DailyGroupStat.group_name.isnot(None), DailyGroupStat.group_name != "")
+    if names is not None:
+        q = q.filter(DailyGroupStat.group_name.in_(list(names)))
+    if start:
+        q = q.filter(DailyGroupStat.biz_date >= start)
+    rows = q.group_by(DailyGroupStat.group_name).all()
+    total_by_g = {g: int(t or 0) for g, t, _ in rows}
+    days_by_g = {g: int(d or 0) for g, _, d in rows}
+    return total_by_g, days_by_g
+
+
+def _legacy_totals(db, names=None, start=None):
+    """旧口径（直接扫 daily_data），仅用于汇总表首次回填期间的兜底；按 names 收窄"""
+    active = _active_tasks_subquery(db)
+    q = db.query(DailyData.group_name, func.count(DailyData.id),
+                 func.count(func.distinct(DailyData.biz_date))) \
+        .join(active, DailyData.task_id == active.c.task_id) \
+        .filter(DailyData.group_name.isnot(None), DailyData.group_name != "")
+    if names is not None:
+        q = q.filter(DailyData.group_name.in_(list(names)))
+    if start:
+        q = q.filter(DailyData.biz_date >= start)
+    rows = q.group_by(DailyData.group_name).all()
+    total_by_g = {g: int(t or 0) for g, t, _ in rows}
+    days_by_g = {g: int(d or 0) for g, _, d in rows}
+    return total_by_g, days_by_g
+
+
+def _compute_group_totals(db, names=None, start=None):
+    if _group_stat_built(db):
+        return _summary_totals(db, names, start)
+    return _legacy_totals(db, names, start)
+
+
+def _summary_key(names):
+    if names is None:
+        return None
+    return tuple(sorted({n for n in names if n}))
+
+
+def _refresh_group_totals(key, names):
+    """后台刷新（独立 session，不阻塞请求线程）"""
+    db = SessionLocal()
+    try:
+        total_by_g, days_by_g = _compute_group_totals(db, names)
+        with _stat_cache_lock:
+            _stat_cache[key] = {"ts": time.time(), "total_by_g": total_by_g,
+                                "days_by_g": days_by_g, "refreshing": False}
+    except Exception:  # noqa
+        with _stat_cache_lock:
+            ent = _stat_cache.get(key)
+            if ent:
+                ent["refreshing"] = False
+    finally:
+        db.close()
+
+
+def _group_totals_cached(db, names=None):
+    """带缓存的统计；过期时返回旧值并后台刷新，无缓存时同步算一次。"""
+    key = _summary_key(names)
     now = time.time()
-    if now - _active_daily_cache["ts"] < _ACTIVE_DAILY_TTL:
-        return _active_daily_cache["total_by_g"], _active_daily_cache["days_by_g"]
-    with _active_daily_lock:
-        # 双重检查：等待锁期间可能已有别的线程（含后台预热）填充了缓存
-        if time.time() - _active_daily_cache["ts"] < _ACTIVE_DAILY_TTL:
-            return _active_daily_cache["total_by_g"], _active_daily_cache["days_by_g"]
-        active = db.query(Order.task_id).filter(
-            Order.status.in_(("未提", "在执")), Order.deleted_at.is_(None),
-            Order.task_id.isnot(None)).subquery()
-        rows = db.query(DailyData.group_name, func.count(DailyData.id),
-                        func.count(func.distinct(DailyData.biz_date))) \
-            .join(active, DailyData.task_id == active.c.task_id) \
-            .filter(DailyData.group_name.isnot(None), DailyData.group_name != "") \
-            .group_by(DailyData.group_name).all()
-        total_by_g = {g: int(t or 0) for g, t, _ in rows}
-        days_by_g = {g: int(d or 0) for g, _, d in rows}
-        _active_daily_cache["ts"] = time.time()
-        _active_daily_cache["total_by_g"] = total_by_g
-        _active_daily_cache["days_by_g"] = days_by_g
-        return total_by_g, days_by_g
+    with _stat_cache_lock:
+        ent = _stat_cache.get(key)
+    if ent and now - ent["ts"] < _STAT_TTL:
+        return ent["total_by_g"], ent["days_by_g"]
+    if ent:
+        with _stat_cache_lock:
+            if not ent.get("refreshing"):
+                ent["refreshing"] = True
+                threading.Thread(target=_refresh_group_totals, args=(key, names), daemon=True).start()
+        return ent["total_by_g"], ent["days_by_g"]
+    total_by_g, days_by_g = _compute_group_totals(db, names)
+    with _stat_cache_lock:
+        _stat_cache[key] = {"ts": time.time(), "total_by_g": total_by_g,
+                            "days_by_g": days_by_g, "refreshing": False}
+    return total_by_g, days_by_g
+
+
+def _active_daily_totals(db, names=None):
+    """各小组名「当前有效订单（未提/在执）」的日活数与去重天数（按 names 收窄）"""
+    return _group_totals_cached(db, names)
 
 
 def _active_daily_range(db, group_name, start_date):
     """某小组名「当前有效订单（未提/在执）」在 start_date 之后的日活数与去重天数"""
-    active = db.query(Order.task_id).filter(
-        Order.status.in_(("未提", "在执")), Order.deleted_at.is_(None),
-        Order.task_id.isnot(None)).subquery()
-    row = db.query(func.count(DailyData.id),
-                   func.count(func.distinct(DailyData.biz_date))) \
-        .join(active, DailyData.task_id == active.c.task_id) \
-        .filter(DailyData.group_name == group_name,
-                DailyData.biz_date >= start_date).one()
-    return int(row[0] or 0), int(row[1] or 0)
+    total_by_g, days_by_g = _compute_group_totals(db, [group_name], start_date)
+    return int(total_by_g.get(group_name, 0) or 0), int(days_by_g.get(group_name, 0) or 0)
 
 
 def _active_daily_total(db, group_name, start_date=None):
     """某小组名「当前有效订单（未提/在执）」的日活数（按统计开始日期过滤）"""
-    active = db.query(Order.task_id).filter(
-        Order.status.in_(("未提", "在执")), Order.deleted_at.is_(None),
-        Order.task_id.isnot(None)).subquery()
-    q = db.query(func.count(DailyData.id)) \
-        .join(active, DailyData.task_id == active.c.task_id) \
-        .filter(DailyData.group_name == group_name)
-    if start_date:
-        q = q.filter(DailyData.biz_date >= start_date)
-    return q.scalar() or 0
+    total_by_g, _ = _compute_group_totals(db, [group_name], start_date)
+    return int(total_by_g.get(group_name, 0) or 0)
 
 
 def _parse_stat_start_date(value):
@@ -139,7 +233,10 @@ def _parse_stat_start_date(value):
 
 def _group_metrics(db, names):
     """批量计算各小组的累计日活数/日均日活量/关联订单/代理（内存聚合，避免逐行 N+1）"""
-    total_by_g, days_by_g = _active_daily_totals(db)
+    total_by_g, days_by_g = _group_totals_cached(db, names)
+    # 复制，避免污染缓存字典
+    total_by_g = dict(total_by_g)
+    days_by_g = dict(days_by_g)
     # 对设了统计开始日期的小组，按开始日期重新统计（覆盖）
     for cfg in db.query(GroupConfig).filter(GroupConfig.group_name.in_(names)).all():
         if cfg.stat_start_date:
@@ -224,7 +321,7 @@ def group_options(db: Session = Depends(get_db), _=Depends(get_current_user)):
         Order.group_name.isnot(None), Order.group_name != "").distinct().all()
     cids = {r[1] for r in rows if r[1]}
     customers = {c.id: c for c in db.query(Customer).filter(Customer.id.in_(cids)).all()} if cids else {}
-    total_by_g, _ = _active_daily_totals(db)
+    total_by_g, _ = _active_daily_totals(db, [r[0] for r in rows])
     data = []
     for g, cid in rows:
         c = customers.get(cid)
@@ -237,6 +334,53 @@ def group_options(db: Session = Depends(get_db), _=Depends(get_current_user)):
         })
     data.sort(key=lambda x: (x["customer_code"] or "", x["group_name"]))
     return {"code": 0, "data": data, "msg": "ok"}
+
+
+# ============ 汇总表全量重建（管理员对账用） ============
+_REBUILD_STATE = {"status": "idle", "done": 0, "total": 0, "rows": 0,
+                  "started_at": None, "finished_at": None, "error": ""}
+
+
+def _run_full_rebuild():
+    db = SessionLocal()
+    try:
+        dates = [r[0] for r in db.query(DailyData.biz_date).distinct().order_by(DailyData.biz_date).all()]
+        _REBUILD_STATE.update(status="running", done=0, total=len(dates), rows=0,
+                              started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                              finished_at=None, error="")
+        for d in dates:
+            _REBUILD_STATE["rows"] += _rebuild_group_stat(db, [d])
+            db.commit()
+            _REBUILD_STATE["done"] += 1
+        _mark_group_stat_built(db)
+        _REBUILD_STATE.update(status="done",
+                              finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        _invalidate_group_cache()
+    except Exception as e:  # noqa
+        try:
+            db.rollback()
+        except Exception:  # noqa
+            pass
+        _REBUILD_STATE.update(status="error", error=str(e),
+                              finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    finally:
+        db.close()
+
+
+@router.post("/rebuild-stat")
+def rebuild_group_stat(_=Depends(require_admin)):
+    """全量重建小组日活汇总表（后台执行，幂等）"""
+    if _REBUILD_STATE.get("status") == "running":
+        return {"code": 0, "data": dict(_REBUILD_STATE), "msg": "重建进行中，请稍候"}
+    _REBUILD_STATE.update(status="running", done=0, total=0, rows=0, error="",
+                          started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), finished_at=None)
+    threading.Thread(target=_run_full_rebuild, daemon=True).start()
+    return {"code": 0, "data": dict(_REBUILD_STATE), "msg": "已开始重建"}
+
+
+@router.get("/rebuild-stat/status")
+def rebuild_group_stat_status(_=Depends(get_current_user)):
+    return {"code": 0, "data": dict(_REBUILD_STATE), "msg": "ok"}
 
 
 @router.post("")

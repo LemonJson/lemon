@@ -18,12 +18,13 @@ from ..database import get_db, SessionLocal
 from ..deps import get_current_user, require_admin, require_permission
 from ..models import (DailyData, Fund, Bill, Alert, Customer, Channel, Category,
                       Order, SysConfig, Operator, SourceFile, Template, WashName, Platform,
-                      CustomerRecharge, CustomerPrice, Notification, Product, ProductSale, GroupConfig)
+                      CustomerRecharge, CustomerPrice, Notification, Product, ProductSale, GroupConfig,
+                      DailyGroupStat)
 from ..pagination import paginate, ok_page
 from ..excel import xlsx_response
 from ..utils import fmt_dt, fmt_date
 from ..schemas import BatchStopBody, GenerateBody, ExtractBody
-from .groups import _invalidate_group_cache, _group_metrics
+from .groups import _invalidate_group_cache, _group_metrics, _rebuild_group_stat
 
 router = APIRouter(prefix="/api", tags=["data"])
 
@@ -137,6 +138,7 @@ def update_daily(did: int, body: dict, db: Session = Depends(get_db), _=Depends(
     d = db.query(DailyData).filter(DailyData.id == did).first()
     if not d:
         raise HTTPException(status_code=404, detail="日活数据不存在")
+    old_date, old_task = d.biz_date, d.task_id
     editable = ["biz_date", "upstream", "task_id", "task_name", "phone", "name",
                 "province", "city", "operator", "cat1", "cat2", "platform",
                 "customer", "secondary_agent", "channel"]
@@ -155,7 +157,11 @@ def update_daily(did: int, body: dict, db: Session = Depends(get_db), _=Depends(
         else:
             setattr(d, field, (str(val).strip() if val is not None and str(val).strip() else None))
     d.updated_at = datetime.now()
+    if d.biz_date != old_date or (d.task_id or "") != (old_task or ""):
+        db.flush()
+        _rebuild_group_stat(db, {old_date, d.biz_date})
     db.commit()
+    _invalidate_group_cache()
     return {"code": 0, "data": None, "msg": "已更新"}
 
 
@@ -837,6 +843,8 @@ async def import_daily(files: List[UploadFile] = File(...), biz_date: str = Form
         n, dd = _import_one_daily_file(db, fn, content, date_obj, sf.id, errors, seen, ctx)
         imported += n
         deduped += dd
+    if imported:
+        _rebuild_group_stat(db, [date_obj])
     db.commit()
     _invalidate_group_cache()
     inactive_items = _count_inactive_orders(db, date_obj)
@@ -975,6 +983,9 @@ async def import_daily_csv(files: List[UploadFile] = File(...), biz_date: str = 
             stats["errors"].append(f"{fn}: {e}")
     if seen_files == 0 and not stats["errors"]:
         raise HTTPException(status_code=422, detail="请选择 csv 文件")
+    if stats["imported"] and stats.get("loaded_dates"):
+        csv_dates = [d for d in (_parse_biz_date(s) for s in stats["loaded_dates"]) if d]
+        _rebuild_group_stat(db, csv_dates)
     db.commit()
     _invalidate_group_cache()
     return {"code": 0, "data": {"imported": stats["imported"], "deduped": stats["deduped"],
@@ -985,8 +996,12 @@ async def import_daily_csv(files: List[UploadFile] = File(...), biz_date: str = 
 @router.post("/daily-data/batch-delete")
 def batch_delete_daily(body: BatchStopBody, db: Session = Depends(get_db), _=Depends(require_permission("daily:batch_delete"))):
     rows = db.query(DailyData).filter(DailyData.id.in_(body.ids)).all()
+    dates = {r.biz_date for r in rows if r.biz_date}
     for r in rows:
         db.delete(r)
+    if dates:
+        db.flush()
+        _rebuild_group_stat(db, dates)
     db.commit()
     _invalidate_group_cache()
     return {"code": 0, "data": {"deleted": len(rows)}, "msg": f"已删除 {len(rows)} 条"}
@@ -999,6 +1014,7 @@ def delete_daily_by_date(body: GenerateBody, db: Session = Depends(get_db), _=De
         raise HTTPException(status_code=422, detail="请选择数据日期")
     n = db.query(DailyData).filter(DailyData.biz_date == d).count()
     db.query(DailyData).filter(DailyData.biz_date == d).delete()
+    db.query(DailyGroupStat).filter(DailyGroupStat.biz_date == d).delete(synchronize_session=False)
     db.commit()
     _invalidate_group_cache()
     return {"code": 0, "data": {"deleted": n}, "msg": f"已删除 {body.date} 的 {n} 条日活数据"}
@@ -1034,6 +1050,7 @@ def backfill_daily_category(db: Session = Depends(get_db), _=Depends(get_current
 def clear_daily(db: Session = Depends(get_db), _=Depends(get_current_user)):
     n = db.query(DailyData).count()
     db.query(DailyData).delete()
+    db.query(DailyGroupStat).delete(synchronize_session=False)
     db.commit()
     _invalidate_group_cache()
     return {"code": 0, "data": {"cleared": n}, "msg": f"已清空 {n} 条日活数据"}

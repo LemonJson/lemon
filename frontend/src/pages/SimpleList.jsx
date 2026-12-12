@@ -141,7 +141,7 @@ const KINDS = {
 
 export default function SimpleList({ kind }) {
   const cfg = KINDS[kind]
-  const { can } = useButtonPerm()
+  const { can, isAdmin } = useButtonPerm()
   const showBatchDel = !!cfg.batchDel && can(`${cfg.perm}:batch_delete`)
   const hasRowOps = !!(cfg.simple || cfg.editUrl || cfg.del || cfg.dl || cfg.handle || cfg.reset || cfg.pwd || cfg.detail || cfg.dailyEdit || cfg.group)
   const { toast, showError } = useToast()
@@ -163,6 +163,7 @@ export default function SimpleList({ kind }) {
   const [groupModal, setGroupModal] = useState(null) // {id?, group_name, limit}
   const [groupOptions, setGroupOptions] = useState([])
   const [groupStop, setGroupStop] = useState(null) // {id, group_name, order_date, reason}
+  const [rebuildRunning, setRebuildRunning] = useState(false)
   const [dailyEdit, setDailyEdit] = useState(null) // {id, biz_date, upstream, task_id, ...}
   const [urlModal, setUrlModal] = useState(null) // {mode, id?, name, level, owner_id, channel_id, platform_id, urls:[string]}
   const [urlOptions, setUrlOptions] = useState({ channels: [], platforms: [] })
@@ -483,6 +484,24 @@ export default function SimpleList({ kind }) {
         toast(res.msg || '已提交停单'); setGroupStop(null); load()
       }, '正在停单…')
     } catch (e) { showError(e.message) }
+  }
+  async function rebuildGroupStat() {
+    if (!(await confirm('将按日活主表全量重建小组统计，可能需要 1–2 分钟，期间页面可用旧数据。确定继续？'))) return
+    try {
+      await api.post('/api/groups/rebuild-stat', {})
+      setRebuildRunning(true)
+      toast('已开始重建小组统计…')
+      const timer = setInterval(async () => {
+        try {
+          const r = await api.get('/api/groups/rebuild-stat/status')
+          const st = r.data || {}
+          if (st.status === 'running') return
+          clearInterval(timer); setRebuildRunning(false)
+          if (st.status === 'error') { showError('重建失败：' + (st.error || '')); return }
+          toast(`重建完成（${st.done}/${st.total} 天，${st.rows} 条）`); load()
+        } catch (e) { clearInterval(timer); setRebuildRunning(false); showError(e.message) }
+      }, 1500)
+    } catch (e) { setRebuildRunning(false); showError(e.message) }
   }
   function toggleSelect(id) {
     setSelected(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id])
@@ -1131,6 +1150,7 @@ export default function SimpleList({ kind }) {
         {cfg.billExp && can('bill:generate') && <button className="btn orange" onClick={() => { setGenBillCustomerIds(customers.filter(c => c.ctype === 'upstream' || c.ctype === 'downstream').map(c => c.id)); setGenBillModal(true) }}>生成账单</button>}
         {cfg.simple && can(`${cfg.perm}:create`) && <button className="btn primary" onClick={() => setSimpleModal({ name: '', status: 1 })}>+ 新增</button>}
         {cfg.group && can('group:create') && <button className="btn primary" onClick={openGroupCreate}>+ 新增配置</button>}
+        {kind === 'groups' && isAdmin && <button className="btn" disabled={rebuildRunning} onClick={rebuildGroupStat}>{rebuildRunning ? '重建中…' : '重建统计'}</button>}
         {cfg.addUrl && can('parts:create') && <button className="btn primary" onClick={openAddUrl}>+ 新增 URL</button>}
         {cfg.clear && can(`${cfg.perm}:clear`) && <button className="btn danger" onClick={clearData}>⚠️ 清空数据</button>}
         {kind === 'users' && can('account:create') && <button className="btn primary" onClick={openUserCreate}>+ 新增账户</button>}

@@ -338,6 +338,17 @@ class DailyData(Base, TimestampMixin):
     dist_status = Column(String(10), default="未分")  # 分数据状态：已分/未分
 
 
+class DailyGroupStat(Base):
+    """小组日活汇总（按 日期×任务×小组 预聚合，供小组监控快速统计）"""
+    __tablename__ = "daily_group_stat"
+    id = Column(Integer, primary_key=True)
+    biz_date = Column(Date, nullable=False)
+    task_id = Column(String(100), nullable=False)
+    group_name = Column(String(100), nullable=False)
+    cnt = Column(Integer, default=0)
+    __table_args__ = (UniqueConstraint("biz_date", "task_id", "group_name", name="uq_daily_group_stat"),)
+
+
 # ============ 业务：洗名库（手机号 → 姓名） ============
 
 class WashName(Base, TimestampMixin):

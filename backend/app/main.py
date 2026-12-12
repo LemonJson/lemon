@@ -283,9 +283,12 @@ def _ensure_indexes():
         ("idx_daily_data_task_id", "daily_data", ["task_id"]),
         ("idx_daily_data_group_name", "daily_data", ["group_name"]),
         ("idx_daily_data_group_biz", "daily_data", ["group_name", "biz_date"]),
+        ("idx_daily_data_biz_task_group", "daily_data", ["biz_date", "task_id", "group_name"]),
         ("idx_orders_task_id", "orders", ["task_id"]),
         ("idx_orders_status", "orders", ["status"]),
         ("idx_orders_group_name", "orders", ["group_name"]),
+        ("idx_daily_group_stat_gbd", "daily_group_stat", ["group_name", "biz_date", "task_id"]),
+        ("idx_daily_group_stat_task", "daily_group_stat", ["task_id"]),
     ]
     try:
         with engine.begin() as conn:
@@ -683,19 +686,78 @@ def _backfill_dist_status_once(db):
 
 def _warm_group_cache_loop():
     """后台预热小组日活统计缓存，避免重启后首次请求因冷缓存/冷磁盘卡顿"""
-    from .routers.groups import _active_daily_totals, _ACTIVE_DAILY_TTL
-    interval = max(_ACTIVE_DAILY_TTL - 5.0, 5.0)
+    from .routers.groups import _group_totals_cached
+    from .models import GroupConfig
+    interval = 60.0
     time.sleep(2)  # 等应用启动完成、数据库就绪后再预热
     while True:
         try:
             db = SessionLocal()
             try:
-                _active_daily_totals(db)
+                names = [r.group_name for r in db.query(GroupConfig).all()]
+                _group_totals_cached(db, names)
             finally:
                 db.close()
         except Exception:  # noqa
             pass
         time.sleep(interval)
+
+
+def _backfill_group_stat_loop():
+    """首次部署：后台逐日构建小组汇总表；未完成前统计走旧口径兜底"""
+    from .routers.groups import (_group_stat_built, _rebuild_group_stat,
+                                 _mark_group_stat_built, _invalidate_group_cache)
+    from .models import DailyData, DailyGroupStat
+    time.sleep(5)
+    db = SessionLocal()
+    try:
+        built = _group_stat_built(db)
+        has_rows = db.query(DailyGroupStat.id).first() is not None
+        has_daily = db.query(DailyData.id).first() is not None
+        if built and (has_rows or not has_daily):
+            return
+        dates = [r[0] for r in db.query(DailyData.biz_date).distinct().order_by(DailyData.biz_date).all()]
+        for d in dates:
+            _rebuild_group_stat(db, [d])
+            db.commit()
+        _mark_group_stat_built(db)
+        _invalidate_group_cache()
+        print(f"[group stat] 汇总表首次构建完成：{len(dates)} 天")
+    except Exception as e:  # noqa
+        try:
+            db.rollback()
+        except Exception:  # noqa
+            pass
+        print(f"[group stat] 首次构建失败：{e}")
+    finally:
+        db.close()
+
+
+def _group_stat_reconcile_loop():
+    """每天低峰自动重建最近 7 天汇总，防止绕过接口写库导致的统计漂移"""
+    from .routers.groups import _rebuild_group_stat, _invalidate_group_cache
+    from .models import DailyData
+    while True:
+        try:
+            now = datetime.now()
+            nxt = now.replace(hour=3, minute=30, second=0, microsecond=0)
+            if nxt <= now:
+                nxt += timedelta(days=1)
+            time.sleep(max((nxt - now).total_seconds(), 60))
+            db = SessionLocal()
+            try:
+                since = datetime.now().date() - timedelta(days=6)
+                dates = [r[0] for r in db.query(DailyData.biz_date)
+                         .filter(DailyData.biz_date >= since).distinct().all()]
+                for d in dates:
+                    _rebuild_group_stat(db, [d])
+                    db.commit()
+                _invalidate_group_cache()
+            finally:
+                db.close()
+        except Exception as e:  # noqa
+            print(f"[group stat reconcile] 失败：{e}")
+            time.sleep(600)
 
 
 def _trash_cleanup_loop():
@@ -863,6 +925,8 @@ def on_startup():
     threading.Thread(target=_agent_order_snapshot_loop, daemon=True).start()
     threading.Thread(target=_trash_cleanup_loop, daemon=True).start()
     threading.Thread(target=_warm_group_cache_loop, daemon=True).start()
+    threading.Thread(target=_backfill_group_stat_loop, daemon=True).start()
+    threading.Thread(target=_group_stat_reconcile_loop, daemon=True).start()
 
 
 @app.get("/healthz")
