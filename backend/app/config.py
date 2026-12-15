@@ -16,7 +16,7 @@ DATABASE_URL = os.getenv(
 # JWT
 SECRET_KEY = os.getenv("SECRET_KEY", "lm-order-system-dev-secret-key-change-me")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 12
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 登录 token 有效期 1 周
 
 # CORS
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
