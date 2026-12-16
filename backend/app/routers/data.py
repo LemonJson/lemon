@@ -2954,7 +2954,7 @@ async def upload_source_file(file: UploadFile = File(...), category: str = Form(
 
 
 @router.delete("/source-files/{sid}")
-def delete_source_file(sid: int, db: Session = Depends(get_db), _=Depends(get_current_user)):
+def delete_source_file(sid: int, db: Session = Depends(get_db), _=Depends(require_permission("file:delete"))):
     s = db.query(SourceFile).filter(SourceFile.id == sid).first()
     if not s:
         raise HTTPException(status_code=404, detail="文件不存在")

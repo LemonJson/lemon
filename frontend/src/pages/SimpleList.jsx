@@ -1184,6 +1184,7 @@ export default function SimpleList({ kind }) {
                     {cfg.group && can('group:edit') && <IconBtn title="编辑" color="#2563eb" onClick={() => openGroupEdit(r)}>{IconEdit}</IconBtn>}
                     {cfg.group && can('group:delete') && <IconBtn title="删除" color="#dc2626" onClick={() => del(r.id)}>{IconDelete}</IconBtn>}
                     {cfg.dl && can('file:download') && <button className="btn small" onClick={() => downloadSourceFile(r)}>下载</button>}
+                    {cfg.del && can(`${cfg.perm}:delete`) && <IconBtn title="删除" color="#dc2626" onClick={() => del(r.id)}>{IconDelete}</IconBtn>}
                     {cfg.handle && r.type === '账单预警' && can('alert:handle') && <button className="btn small primary" onClick={() => openRecharge(r)}>充值</button>}
                     {cfg.handle && r.type === '停单提醒' && can('alert:handle') && <button className="btn small primary" onClick={() => openStop(r)}>停单</button>}
                     {cfg.reset && can('account:reset') && <IconBtn title="重置密码" color="#2563eb" onClick={() => resetPwd(r.id)}>{IconKey}</IconBtn>}
