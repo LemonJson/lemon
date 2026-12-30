@@ -394,11 +394,12 @@ def _wash_name_by_phone(db, phone):
 
 
 def _norm_daily_url(u):
-    """C 日活 URL 匹配配件表时的规范化：忽略大小写、首尾空格、参数/锚点、尾斜杠"""
+    """C 日活 URL 匹配配件表时的规范化：忽略大小写、首尾空格、协议(http/https)、参数/锚点、尾斜杠"""
     s = str(u or "").strip().lower()
     if not s:
         return ""
     s = s.split("#", 1)[0].split("?", 1)[0].strip()
+    s = re.sub(r"^(?:https?:)?//", "", s)
     return s.rstrip("/")
 
 
