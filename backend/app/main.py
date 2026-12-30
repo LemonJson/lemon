@@ -352,7 +352,7 @@ def _migrate_mb019_collision():
             ws.data_validations.dataValidation.clear()
             dropdowns = {
                 "状态": "未提,在执,改单,待停,已停",
-                "甲方": "新,牛",
+                "甲方": "牛,新,甲方C",
                 "是否加名": "是,否",
                 "是否撞库": "是,否",
                 "渠道": "106,小程序,直播间,dpi-白,dpi-灰,dpi-黑",
@@ -404,18 +404,23 @@ def _sync_mb019_channel_dropdown():
             ch_col = next((c for c, h in enumerate(headers, 1) if h is not None and str(h).replace("\n", "").strip() == "渠道"), None)
             ch_letter = get_column_letter(ch_col)
             desired = ",".join(channels)
-            # 已一致则跳过，避免无谓写库
-            current = None
-            for dv in ws.data_validations.dataValidation:
-                sq = str(dv.sqref or "")
-                if sq.startswith(ch_letter + "2:") or (":" in sq and sq.split(":")[0].rstrip("0123456789") == ch_letter):
-                    current = (dv.formula1 or "").strip('"')
-                    break
-            if current == desired:
+            desired_party = "牛,新,甲方C"
+
+            def _dv_formula(letter):
+                for dv in ws.data_validations.dataValidation:
+                    sq = str(dv.sqref or "")
+                    if sq.startswith(letter + "2:") or (":" in sq and sq.split(":")[0].rstrip("0123456789") == letter):
+                        return (dv.formula1 or "").strip('"')
+                return None
+
+            party_col = next((c for c, h in enumerate(headers, 1) if h is not None and str(h).replace("\n", "").strip() == "甲方"), None)
+            # 已一致（渠道与甲方下拉均最新）则跳过，避免无谓写库
+            if _dv_formula(ch_letter) == desired and (
+                    party_col is None or _dv_formula(get_column_letter(party_col)) == desired_party):
                 return
             dropdowns = {
                 "状态": "未提,在执,改单,待停,已停",
-                "甲方": "新,牛",
+                "甲方": desired_party,
                 "加名": "是,否",
                 "撞库": "是,否",
                 "渠道": desired,
@@ -483,7 +488,7 @@ def _migrate_mb019_remove_cols():
                         if c.name and c.name.strip()]
             dropdowns = {
                 "状态": "未提,在执,改单,待停,已停",
-                "甲方": "新,牛",
+                "甲方": "牛,新,甲方C",
                 "加名": "是,否",
                 "撞库": "是,否",
                 "渠道": ",".join(channels) if channels else "106,小程序,直播间,dpi-白,dpi-灰,dpi-黑",

@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db, SessionLocal
 from ..deps import get_current_user, require_admin, require_permission
 from ..models import (DailyData, Fund, Bill, Alert, Customer, Channel, Category,
-                      Order, SysConfig, Operator, SourceFile, Template, WashName, Platform,
+                      Order, SysConfig, Operator, SourceFile, Template, WashName, Platform, Url,
                       CustomerRecharge, CustomerPrice, Notification, Product, ProductSale, GroupConfig,
                       DailyGroupStat)
 from ..pagination import paginate, ok_page
@@ -393,6 +393,61 @@ def _wash_name_by_phone(db, phone):
     return w.name if w and w.name else ""
 
 
+def _norm_daily_url(u):
+    """C 日活 URL 匹配配件表时的规范化：忽略大小写、首尾空格、参数/锚点、尾斜杠"""
+    s = str(u or "").strip().lower()
+    if not s:
+        return ""
+    s = s.split("#", 1)[0].split("?", 1)[0].strip()
+    return s.rstrip("/")
+
+
+def _build_url_platform_map(db):
+    """配件表 URL（规范化）→ 平台名称；同 URL 优先启用记录、按 id 先到先得"""
+    platform_names = {p.id: p.name for p in db.query(Platform).all() if p.name}
+    mapping = {}
+    urls = sorted(db.query(Url).all(),
+                  key=lambda x: (-(x.status if x.status is not None else 1), x.id or 0))
+    for u in urls:
+        plat_name = platform_names.get(u.platform_id)
+        key = _norm_daily_url(u.url)
+        if key and plat_name:
+            mapping.setdefault(key, plat_name)
+    return mapping
+
+
+def _platform_by_url(db, url):
+    key = _norm_daily_url(url)
+    if not key:
+        return ""
+    return _build_url_platform_map(db).get(key, "")
+
+
+def _c_header_indexes(values):
+    """识别甲方C日活固定 6 列表头（任务名/msisdn/url/province/city/carrier），返回列索引"""
+    if not values:
+        return None
+    hs = [re.sub(r"[\s\u3000]+", "", str(v or "")).strip().lstrip("\ufeff").lower() for v in values]
+    need = ("任务名", "msisdn", "url", "province", "city", "carrier")
+    idx = {}
+    for key in need:
+        try:
+            idx[key] = hs.index(key)
+        except ValueError:
+            return None
+    return idx
+
+
+def _detect_daily_format(rows):
+    if not rows:
+        return "new"
+    if _c_header_indexes(rows[0]) is not None:
+        return "c"
+    if _is_header_row(rows[0]):
+        return "niu"
+    return "new"
+
+
 def _build_import_ctx(db):
     """预加载导入所需的参考数据，避免逐行 N+1 查询"""
     wash = {w.phone: w.name for w in db.query(WashName).filter(WashName.name.isnot(None), WashName.name != "").all()}
@@ -408,7 +463,8 @@ def _build_import_ctx(db):
         prices[(p.customer_id, p.channel_id, p.operator_id)] = float(p.price)
     return {"wash": wash, "platforms": platforms, "cats": cats,
             "customers": customers, "operators": operators, "channels": channels,
-            "orders": orders, "templates": templates, "prices": prices}
+            "orders": orders, "templates": templates, "prices": prices,
+            "url_platforms": _build_url_platform_map(db)}
 
 
 def _ctx_order_info(ctx, task_id):
@@ -660,14 +716,110 @@ def _import_new_excel(db, content, biz_date, source_file, source_file_id, errors
     return n, deduped
 
 
+def _import_c_excel(db, content, biz_date, source_file, source_file_id, errors, seen, ctx=None, rows=None):
+    """解析甲方C日活 excel（带表头）：任务名(工单号)/msisdn/url/province/city/carrier。
+    url 规范化匹配配件表得到平台，覆盖订单带入的平台并据此带出品类；未匹配则回退订单平台。"""
+    if rows is None:
+        rows = _read_excel_rows(content)
+    if not rows:
+        return 0, 0
+    idx = _c_header_indexes(rows[0])
+    if idx is None:
+        errors.append(f"{source_file}: 甲方C日活表头不正确，需为 任务名/msisdn/url/province/city/carrier")
+        return 0, 0
+    n = 0
+    deduped = 0
+    batch = []
+    now = datetime.now()
+    for values in rows[1:]:
+        if not any((str(v) if v is not None else "").strip() for v in values):
+            continue
+
+        def cell(key):
+            i = idx.get(key, -1)
+            return str(values[i]).strip() if 0 <= i < len(values) and values[i] is not None else ""
+
+        task_id = cell("任务名")
+        phone = cell("msisdn")
+        raw_url = cell("url")
+        province = cell("province")
+        city = cell("city")
+        carrier = cell("carrier")
+        if not phone:
+            continue
+        key = (task_id, phone)
+        if key in seen:
+            deduped += 1
+            continue
+        seen.add(key)
+        info = _ctx_order_info(ctx, task_id) if ctx else _order_info_by_task_id(db, task_id)
+        if ctx:
+            url_platform = ctx.get("url_platforms", {}).get(_norm_daily_url(raw_url), "")
+        else:
+            url_platform = _platform_by_url(db, raw_url)
+        platform = url_platform or info.get("platform") or ""
+        cat1, cat2 = _ctx_cat(ctx, platform) if ctx else _cat_by_platform(db, platform)
+        batch.append({
+            "biz_date": biz_date,
+            "upstream": info.get("upstream") or "",
+            "task_id": task_id,
+            "task_name": info.get("task_name") or "",
+            "phone": phone,
+            "name": _ctx_wash(ctx, phone) if ctx else _wash_name_by_phone(db, phone),
+            "province": province,
+            "city": city,
+            "operator": carrier or info.get("operator") or "",
+            "cat1": cat1,
+            "cat2": cat2,
+            "platform": platform,
+            "customer": info.get("customer") or "",
+            "secondary_agent": info.get("secondary_agent") or "",
+            "channel": info.get("channel") or "",
+            "group_name": info.get("group_name") or "",
+            "customer_id": info.get("customer_id"),
+            "upstream_id": info.get("upstream_id"),
+            "channel_id": info.get("channel_id"),
+            "operator_id": info.get("operator_id"),
+            "price": info.get("price"),
+            "add_name": info.get("add_name"),
+            "order_no": info.get("order_no"),
+            "tpl_code": info.get("tpl_code"),
+            "check_collision": info.get("check_collision"),
+            "status": info.get("status"),
+            "order_date": info.get("order_date"),
+            "end_date": info.get("end_date"),
+            "upstream_price": info.get("upstream_price"),
+            "source_file": source_file,
+            "source_file_id": source_file_id,
+            "created_at": now,
+            "updated_at": now,
+        })
+        n += 1
+        if len(batch) >= 5000:
+            db.execute(insert(DailyData), batch)
+            batch = []
+    if batch:
+        db.execute(insert(DailyData), batch)
+    return n, deduped
+
+
 def _import_one_daily_file(db, fn, content, date_obj, source_file_id, errors, seen, ctx=None):
-    """处理单个文件（zip 或 excel），返回 (导入条数, 去重条数)"""
+    """处理单个文件（zip 或 excel，自动识别牛/新/甲方C格式），返回 (导入条数, 去重条数)"""
     ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
     if ext not in ("zip", "xlsx", "xls"):
         errors.append(f"{fn}: 仅支持 zip / xlsx / xls 文件")
         return 0, 0
     n = 0
     deduped = 0
+
+    def _import_rows(raw, rows, source_name):
+        fmt = _detect_daily_format(rows)
+        if fmt == "c":
+            return _import_c_excel(db, raw, date_obj, source_name, source_file_id, errors, seen, ctx, rows=rows)
+        if fmt == "niu":
+            return _import_niu_excel(db, raw, date_obj, source_name, source_file_id, errors, seen, ctx, rows=rows)
+        return _import_new_excel(db, raw, date_obj, source_name, source_file_id, errors, seen, ctx, rows=rows)
+
     if ext == "zip":
         import zipfile
         try:
@@ -675,7 +827,9 @@ def _import_one_daily_file(db, fn, content, date_obj, source_file_id, errors, se
             for name in zf.namelist():
                 if name.lower().endswith((".xlsx", ".xls")):
                     try:
-                        nn, dd = _import_niu_excel(db, zf.read(name), date_obj, fn, source_file_id, errors, seen, ctx)
+                        raw = zf.read(name)
+                        rows = _read_excel_rows(raw)
+                        nn, dd = _import_rows(raw, rows, fn)
                         n += nn
                         deduped += dd
                     except Exception as e:  # noqa
@@ -685,20 +839,43 @@ def _import_one_daily_file(db, fn, content, date_obj, source_file_id, errors, se
             errors.append(f"{fn}: 解压失败 {e}")
     else:
         rows = _read_excel_rows(content)
-        first = rows[0] if rows else None
-        if _is_header_row(first):
-            nn, dd = _import_niu_excel(db, content, date_obj, fn, source_file_id, errors, seen, ctx, rows=rows)
-        else:
-            nn, dd = _import_new_excel(db, content, date_obj, fn, source_file_id, errors, seen, ctx, rows=rows)
+        nn, dd = _import_rows(content, rows, fn)
         n += nn
         deduped += dd
     return n, deduped
 
 
-def _extract_task_ids_from_excel(content):
-    """解析 excel，返回所有（有手机号行的）任务id列表（可能含空串）"""
+def _extract_excel_records(content, url_platforms=None):
+    """解析 excel，返回 (有手机号行的任务id列表, 甲方C未匹配配件/平台的URL统计)
+    URL 统计结构：{规范化url: {"url": 展示原文, "qty": 条数}}"""
     rows = _read_excel_rows(content)
     tids = []
+    unmatched_urls = {}
+    if not rows:
+        return tids, unmatched_urls
+    c_idx = _c_header_indexes(rows[0])
+    if c_idx is not None:
+        ti, pi, ui = c_idx["任务名"], c_idx["msisdn"], c_idx["url"]
+        for values in rows[1:]:
+            if not any((str(v) if v is not None else "").strip() for v in values):
+                continue
+            vals = [str(v).strip() if v is not None else "" for v in values]
+            phone = vals[pi] if 0 <= pi < len(vals) else ""
+            if not phone:
+                continue
+            tid = vals[ti] if 0 <= ti < len(vals) else ""
+            tids.append(tid)
+            if url_platforms is not None:
+                raw_url = vals[ui] if 0 <= ui < len(vals) else ""
+                norm = _norm_daily_url(raw_url)
+                if norm not in url_platforms:
+                    ent = unmatched_urls.get(norm)
+                    if ent is None:
+                        ent = {"url": raw_url or "(空URL)", "qty": 0}
+                        unmatched_urls[norm] = ent
+                    ent["qty"] += 1
+        return tids, unmatched_urls
+
     header = None
     header_mode = False
     tid_i = phone_i = -1
@@ -730,37 +907,54 @@ def _extract_task_ids_from_excel(content):
             tid = vals[1] if len(vals) > 1 else ""
         if phone:
             tids.append(tid)
-    return tids
+    return tids, unmatched_urls
 
 
-def _extract_task_ids(fn, content):
+def _extract_task_ids_from_excel(content):
+    return _extract_excel_records(content)[0]
+
+
+def _extract_file_records(fn, content, url_platforms=None):
     ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
     tids = []
+    unmatched_urls = {}
     if ext == "zip":
         import zipfile
         zf = zipfile.ZipFile(io.BytesIO(content))
         for name in zf.namelist():
             if name.lower().endswith((".xlsx", ".xls")):
-                tids += _extract_task_ids_from_excel(zf.read(name))
+                t, u = _extract_excel_records(zf.read(name), url_platforms)
+                tids += t
+                for k, ent in u.items():
+                    cur = unmatched_urls.setdefault(k, {"url": ent["url"], "qty": 0})
+                    cur["qty"] += ent["qty"]
         zf.close()
     elif ext in ("xlsx", "xls"):
-        tids += _extract_task_ids_from_excel(content)
-    return tids
+        tids, unmatched_urls = _extract_excel_records(content, url_platforms)
+    return tids, unmatched_urls
+
+
+def _extract_task_ids(fn, content):
+    return _extract_file_records(fn, content)[0]
 
 
 def _count_import_issues(db, file_list, date_obj):
-    """一次解析所有文件，同时统计「未匹配订单」与「已停订单异常」两类问题，避免重复解析 Excel。
-    返回 (unmatched_total, unmatched_items, stopped_total, stopped_items)"""
+    """一次解析所有文件，统计「未匹配订单」「已停订单异常」「未匹配配件/平台的URL」三类问题，避免重复解析 Excel。
+    返回 (unmatched_total, unmatched_items, stopped_total, stopped_items, unmatched_url_total, unmatched_url_items)"""
     order_tids = {r[0] for r in db.query(Order.task_id).filter(Order.deleted_at.is_(None)).all() if r[0]}
     stopped = {o.task_id: o for o in db.query(Order).filter(Order.status == "已停", Order.deleted_at.is_(None)).all() if o.task_id}
     chans = {c.id: c.name for c in db.query(Channel).all()}
+    url_platforms = _build_url_platform_map(db)
     unmatched_total = 0
     unmatched_cnt = defaultdict(int)
     stopped_total = 0
     stopped_tids = set()
     stopped_cnt = defaultdict(int)
+    unmatched_url_cnt = defaultdict(int)
+    unmatched_url_disp = {}
     for fn, content in file_list:
-        for tid in _extract_task_ids(fn, content):
+        tids, file_unmatched_urls = _extract_file_records(fn, content, url_platforms)
+        for tid in tids:
             if tid not in order_tids:
                 unmatched_total += 1
                 if tid:
@@ -771,6 +965,10 @@ def _count_import_issues(db, file_list, date_obj):
                     stopped_total += 1
                     stopped_tids.add(tid)
                     stopped_cnt[tid] += 1
+        for k, ent in file_unmatched_urls.items():
+            unmatched_url_cnt[k] += ent["qty"]
+            if k not in unmatched_url_disp:
+                unmatched_url_disp[k] = ent["url"]
     unmatched_items = [{"task_id": tid, "task_name": "", "channel": "", "reason": "未匹配到订单（系统中无此工单号）",
                         "qty": unmatched_cnt[tid]} for tid in sorted(unmatched_cnt)]
     stopped_items = []
@@ -781,7 +979,13 @@ def _count_import_issues(db, file_list, date_obj):
                               "channel": chans.get(o.channel_id, "") if o else "",
                               "reason": f"已停订单，数据日期已过末次出数日（截止日期 {end_str}）" if end_str else "已停订单，数据日期已过末次出数日",
                               "qty": stopped_cnt[tid]})
-    return unmatched_total, unmatched_items, stopped_total, stopped_items
+    unmatched_url_total = sum(unmatched_url_cnt.values())
+    unmatched_url_items = [
+        {"url": unmatched_url_disp.get(k, k) or "(空URL)", "task_id": "", "task_name": "", "channel": "",
+         "reason": "未匹配到配件/平台（配件表无此 URL 或未关联平台）", "qty": unmatched_url_cnt[k]}
+        for k in sorted(unmatched_url_cnt, key=lambda x: (-unmatched_url_cnt[x], x))
+    ]
+    return unmatched_total, unmatched_items, stopped_total, stopped_items, unmatched_url_total, unmatched_url_items
 
 
 def _count_inactive_orders(db, date_obj):
@@ -813,13 +1017,18 @@ async def import_daily(files: List[UploadFile] = File(...), biz_date: str = Form
         if content:
             file_list.append((fn, content))
 
-    # 未匹配订单 或 已停订单异常数据时，弹出提示确认（一次解析同时统计两类）
+    # 未匹配订单 / 已停订单异常 / C 日活 URL 未匹配配件平台时，弹出提示确认（一次解析统计三类）
     if not confirm:
-        unmatched, unmatched_items, stopped_abnormal, stopped_items = _count_import_issues(db, file_list, date_obj)
-        if unmatched > 0 or stopped_abnormal > 0:
+        (unmatched, unmatched_items, stopped_abnormal, stopped_items,
+         unmatched_url, unmatched_url_items) = _count_import_issues(db, file_list, date_obj)
+        if unmatched > 0 or stopped_abnormal > 0 or unmatched_url > 0:
+            msg = f"有 {unmatched} 条数据未匹配到订单，{stopped_abnormal} 条关联到已停订单"
+            if unmatched_url > 0:
+                msg += f"，{unmatched_url} 条 URL 未匹配到配件/平台"
             return {"code": 0, "data": {"needs_confirm": True, "unmatched": unmatched, "unmatched_items": unmatched_items,
-                                        "stopped_abnormal": stopped_abnormal, "stopped_items": stopped_items},
-                    "msg": f"有 {unmatched} 条数据未匹配到订单，{stopped_abnormal} 条关联到已停订单"}
+                                        "stopped_abnormal": stopped_abnormal, "stopped_items": stopped_items,
+                                        "unmatched_url": unmatched_url, "unmatched_url_items": unmatched_url_items},
+                    "msg": msg}
 
     # 当天已有 (任务id, 手机号)，用于同任务内去重
     seen = {(r.task_id, r.phone) for r in db.query(DailyData).filter(DailyData.biz_date == date_obj).all()}
@@ -1309,8 +1518,12 @@ def export_warn(body: dict, db: Session = Depends(get_db), _=Depends(get_current
         c.fill = header_fill
         c.border = border
         c.alignment = center
+    def item_vals(item):
+        return [item.get("task_id") or item.get("url") or "", item.get("task_name", ""),
+                item.get("qty", ""), item.get("reason", "")]
+
     for i, item in enumerate(items, 2):
-        vals = [item.get("task_id", ""), item.get("task_name", ""), item.get("qty", ""), item.get("reason", "")]
+        vals = item_vals(item)
         for j, v in enumerate(vals, 1):
             c = ws.cell(row=i, column=j, value=v)
             c.border = border
@@ -1324,7 +1537,7 @@ def export_warn(body: dict, db: Session = Depends(get_db), _=Depends(get_current
     for j, h in enumerate(headers, 1):
         max_len = disp_len(h)
         for item in items:
-            v = [item.get("task_id", ""), item.get("task_name", ""), item.get("qty", ""), item.get("reason", "")][j - 1]
+            v = item_vals(item)[j - 1]
             max_len = max(max_len, disp_len(v))
         ws.column_dimensions[get_column_letter(j)].width = min(max_len + 2, 60)
 

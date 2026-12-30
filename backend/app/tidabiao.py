@@ -513,13 +513,26 @@ def _select_code(db, action, o):
     return None
 
 
-def _filename_for(code, mmdd):
-    party, channel, suffix = _CODE_META.get(code, ("", "", ""))
-    if party == "牛":
+def _party_label(db, o):
+    """提单文件名/分组用甲方标签：牛→牛，甲方C→C（文件名 LM-C），其余按新处理"""
+    up = db.query(Customer).filter(Customer.id == o.upstream_id).first()
+    name = (up.name or "").strip() if up else ""
+    if name == "牛":
+        return "牛"
+    if name == "甲方C":
+        return "C"
+    return "新"
+
+
+def _filename_for(code, mmdd, label=None):
+    meta_party, channel, suffix = _CODE_META.get(code, ("", "", ""))
+    label = label or meta_party
+    if label == "牛":
         return f"{mmdd}-LM牛-{suffix}.xlsx"
+    tag = "LM-C" if label == "C" else f"LM{label}"
     if channel:
-        return f"{mmdd}-LM新-{channel}-{suffix}.xlsx"
-    return f"{mmdd}-LM新-{suffix}.xlsx"
+        return f"{mmdd}-{tag}-{channel}-{suffix}.xlsx"
+    return f"{mmdd}-{tag}-{suffix}.xlsx"
 
 
 def _cell_value_split(kind, key, vals, url):
@@ -679,12 +692,13 @@ def generate_tidabiao_all(db, orders, mmdd=None):
                 code = _select_code(db, action, o)
                 if not code:
                     continue
-                groups.setdefault(code, []).append(o)
-            for code, olist in groups.items():
+                label = _party_label(db, o)
+                groups.setdefault((label, code), []).append(o)
+            for (label, code), olist in groups.items():
                 tpl = db.query(Template).filter(Template.code == code).first()
                 if not tpl or not tpl.file_data:
                     continue
-                name = _filename_for(code, mmdd)
+                name = _filename_for(code, mmdd, label)
                 data = _fill_uploaded_template(db, tpl, olist, action)
                 if name and data:
                     zf.writestr(name, data.read())

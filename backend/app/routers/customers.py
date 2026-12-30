@@ -9,10 +9,12 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import get_current_user, require_admin, require_permission
 from ..models import (Customer, CustomerRecharge, CustomerPrice, Channel,
-                      Bill, Order, Url, Category, Alert, SysConfig, Operator, ProductSale)
+                      Bill, Order, Url, Category, Alert, SysConfig, Operator, ProductSale,
+                      Template)
 from ..schemas import CustomerBody, RechargeBody, PriceBody
 from ..pagination import paginate, ok_page
 from ..utils import fmt_dt, fmt_date
+from ..excel import xlsx_response
 
 router = APIRouter(prefix="/api/customers", tags=["customers"])
 
@@ -45,11 +47,8 @@ def set_recharge_rate(body: dict, db: Session = Depends(get_db), _=Depends(get_c
     return {"code": 0, "data": {"rate": rate}, "msg": "汇率已保存"}
 
 
-@router.get("")
-def list_customers(db: Session = Depends(get_db), _=Depends(get_current_user),
-                   q: str = "", code: str = "", name: str = "", ctype: str = "",
-                   tg_id: str = "", status: str = "", note: str = "",
-                   page: int = 1, per_page: int = 10):
+def _customer_query(db, q="", code="", name="", ctype="", tg_id="", status="", note=""):
+    """客户列表/导出共用筛选；兼容前端传「上游/下游」「启用/停用」中文值"""
     qy = db.query(Customer).filter(Customer.deleted_at.is_(None))
     if q:
         like = f"%{q}%"
@@ -60,13 +59,32 @@ def list_customers(db: Session = Depends(get_db), _=Depends(get_current_user),
     if name:
         qy = qy.filter(Customer.name.like(f"%{name}%"))
     if ctype:
+        ctype = {"上游": "upstream", "下游": "downstream"}.get(ctype, ctype)
         qy = qy.filter(Customer.ctype == ctype)
     if tg_id:
         qy = qy.filter(Customer.tg_id.like(f"%{tg_id}%"))
     if status:
-        qy = qy.filter(Customer.status == int(status))
+        status_map = {"启用": 1, "停用": 0}
+        if status in status_map:
+            status = status_map[status]
+        else:
+            try:
+                status = int(status)
+            except (TypeError, ValueError):
+                status = None
+        if status is not None:
+            qy = qy.filter(Customer.status == status)
     if note:
         qy = qy.filter(Customer.note.like(f"%{note}%"))
+    return qy
+
+
+@router.get("")
+def list_customers(db: Session = Depends(get_db), _=Depends(get_current_user),
+                   q: str = "", code: str = "", name: str = "", ctype: str = "",
+                   tg_id: str = "", status: str = "", note: str = "",
+                   page: int = 1, per_page: int = 10):
+    qy = _customer_query(db, q, code, name, ctype, tg_id, status, note)
     total, rows = paginate(qy, page, per_page)
     alert_customers = {r[0] for r in db.query(Alert.customer_id).filter(Alert.type == "账单预警", Alert.status == "未处理").all() if r[0]}
     data = []
@@ -75,6 +93,41 @@ def list_customers(db: Session = Depends(get_db), _=Depends(get_current_user),
         d["has_alert"] = c.id in alert_customers
         data.append(d)
     return ok_page(data, total)
+
+
+@router.get("/export")
+def export_customers(db: Session = Depends(get_db), _=Depends(require_permission("customer:export")),
+                     q: str = "", code: str = "", name: str = "", ctype: str = "",
+                     tg_id: str = "", status: str = "", note: str = ""):
+    """导出客户基础信息（按当前筛选条件，不分页）"""
+    rows = _customer_query(db, q, code, name, ctype, tg_id, status, note) \
+        .order_by(Customer.code).all()
+    tpl_ids = {c.bill_tpl_id for c in rows if c.bill_tpl_id}
+    tpl_names = {}
+    if tpl_ids:
+        tpl_names = {t.id: f"{t.code or ''} {t.name or ''}".strip()
+                     for t in db.query(Template).filter(Template.id.in_(tpl_ids)).all()}
+    headers = ["客户编号", "客户名称", "类型", "飞机账号ID", "是否记账", "余额（元）",
+               "预警额度（元）", "合作开始日期", "合作结束日期", "账单模版", "状态",
+               "备注", "创建时间", "更新时间"]
+
+    def gen():
+        for c in rows:
+            yield [
+                c.code, c.name, "上游" if c.ctype == "upstream" else "下游",
+                c.tg_id or "", "是" if c.is_accounted else "否",
+                float(c.balance) if c.balance is not None else 0,
+                float(c.warn_amount) if c.warn_amount is not None else 0,
+                fmt_date(c.start_date) if c.start_date else "",
+                fmt_date(c.end_date) if c.end_date else "",
+                tpl_names.get(c.bill_tpl_id, ""),
+                "启用" if c.status == 1 else "停用",
+                c.note or "",
+                fmt_dt(c.created_at) or "", fmt_dt(c.updated_at) or "",
+            ]
+
+    filename = f"客户基础信息_{datetime.now().strftime('%Y%m%d')}.xlsx"
+    return xlsx_response(headers, gen(), filename, "客户信息")
 
 
 @router.get("/{cid}")

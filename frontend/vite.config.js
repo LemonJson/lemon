@@ -13,7 +13,8 @@ export default defineConfig({
       '.loca.lt',
     ],
     proxy: {
-      '/api': 'http://127.0.0.1:8000'
+      // 本地开发后端使用 8001（8000 留给生产/已部署服务）
+      '/api': 'http://127.0.0.1:8001'
     }
   }
 })

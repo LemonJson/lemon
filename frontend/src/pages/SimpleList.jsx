@@ -832,8 +832,9 @@ export default function SimpleList({ kind }) {
         const items = [
           ...(data.data.unmatched_items || []),
           ...(data.data.stopped_items || []),
+          ...(data.data.unmatched_url_items || []),
         ]
-        setImportWarn({ title: '以下工单数据异常，是否继续导入？', items, confirm: true })
+        setImportWarn({ title: '以下数据异常，是否继续导入？', items, confirm: true })
         return
       }
       setBusyMsg('正在处理数据，请稍候…'); setBusyProgress(100)
@@ -1496,10 +1497,10 @@ export default function SimpleList({ kind }) {
         <Modal title={importWarn.title} onClose={() => setImportWarn(null)} wide>
           <div className="table-scroll" style={{ maxHeight: 420 }}>
             <table>
-              <thead><tr><th style={{ width: 56 }}>序号</th><th>工单号</th><th>任务名</th><th className="num">数量</th><th>原因</th></tr></thead>
+              <thead><tr><th style={{ width: 56 }}>序号</th><th>工单号 / URL</th><th>任务名</th><th className="num">数量</th><th>原因</th></tr></thead>
               <tbody>
                 {importWarn.items.map((x, i) => (
-                  <tr key={i}><td className="num">{i + 1}</td><td>{x.task_id || '—'}</td><td>{x.task_name || '—'}</td><td className="num">{x.qty ?? '—'}</td><td style={{ whiteSpace: 'normal', wordBreak: 'break-all' }}>{x.reason || '—'}</td></tr>
+                  <tr key={i}><td className="num">{i + 1}</td><td style={{ whiteSpace: 'normal', wordBreak: 'break-all' }}>{x.task_id || x.url || '—'}</td><td>{x.task_name || '—'}</td><td className="num">{x.qty ?? '—'}</td><td style={{ whiteSpace: 'normal', wordBreak: 'break-all' }}>{x.reason || '—'}</td></tr>
                 ))}
               </tbody>
             </table>

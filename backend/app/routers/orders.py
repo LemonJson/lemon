@@ -529,8 +529,15 @@ def _next_order_no(db, order_date=None):
     return f"{prefix}{max_seq + 1:04d}"
 
 
-def _gen_new_task_id(db, order_date, channel_name, operator_name, province, city, excl_city):
-    """甲方=新 时自动生成工单号：146-{前缀}-{mmdd}-LM{mmdd}{四位顺序号}
+def _task_id_prefix(up):
+    """上游名称 → 工单号首段（仅「新」「甲方C」自动生成，其余返回 None）"""
+    if up is None:
+        return None
+    return {"新": "146", "甲方C": "95TG"}.get((up.name or "").strip())
+
+
+def _gen_new_task_id(db, order_date, channel_name, operator_name, province, city, excl_city, prefix="146"):
+    """自动生成工单号：{prefix}-{前缀}-{mmdd}-LM{mmdd}{四位顺序号}（新=146，甲方C=95TG，序号按 prefix 独立计数）
     前缀规则：106→kz，小程序→xcx，dpi(省份/全国)→yd/ltd/dxdpi，dpi(地市/排除地市)→移动/联通/电信dpi
     """
     d = order_date or date.today()
@@ -543,7 +550,9 @@ def _gen_new_task_id(db, order_date, channel_name, operator_name, province, city
             d = date.today()
     mmdd = d.strftime("%m%d")
     max_seq = 0
-    for (tid,) in db.query(Order.task_id).filter(Order.task_id.like(f"%LM{mmdd}%")).all():
+    for (tid,) in db.query(Order.task_id).filter(
+            Order.task_id.like(f"{prefix}-%"),
+            Order.task_id.like(f"%LM{mmdd}%")).all():
         m = re.match(rf".*LM{mmdd}(\d{{4}})$", tid or "")
         if m:
             max_seq = max(max_seq, int(m.group(1)))
@@ -563,7 +572,7 @@ def _gen_new_task_id(db, order_date, channel_name, operator_name, province, city
         mid = op_map.get(op) or (op + "dpi" if op else "dpi")
     else:
         return None
-    return f"146-{mid}-{mmdd}-LM{mmdd}{seq}"
+    return f"{prefix}-{mid}-{mmdd}-LM{mmdd}{seq}"
 
 
 ACTIVE_STATUSES = ("未提", "在执", "改单")
@@ -634,14 +643,15 @@ def create_order(body: OrderBody, db: Session = Depends(get_db), user=Depends(ge
         missing.append("一级代理")
     if missing:
         raise HTTPException(status_code=422, detail=f"缺少必填字段：{'、'.join(missing)}")
-    # 甲方=新 时自动生成工单号（牛则保持原样）
+    # 甲方=新/甲方C 时自动生成工单号（牛则保持原样）
     up = db.query(Customer).filter(Customer.id == body.upstream_id).first()
     task_id = body.task_id or ""
-    if up and up.name == "新":
+    prefix = _task_id_prefix(up)
+    if prefix:
         ch = db.query(Channel).filter(Channel.id == body.channel_id).first()
         op = db.query(Operator).filter(Operator.id == body.operator_id).first()
         gen = _gen_new_task_id(db, body.order_date, ch.name if ch else "", op.name if op else "",
-                               body.province, body.city, body.excl_city)
+                               body.province, body.city, body.excl_city, prefix=prefix)
         if gen:
             task_id = gen
     if _find_dup_task_id(db, task_id):
@@ -722,13 +732,14 @@ def update_order(oid: int, body: OrderBody, db: Session = Depends(get_db), user=
     else:
         new_status = "改单" if changed_fields else o.status
 
-    # 甲方=新 且 工单号为空 时自动生成工单号
+    # 甲方=新/甲方C 且 工单号为空 时自动生成工单号
     up = db.query(Customer).filter(Customer.id == body.upstream_id).first()
-    if up and up.name == "新" and not (body.task_id or "").strip():
+    prefix = _task_id_prefix(up)
+    if prefix and not (body.task_id or "").strip():
         ch = db.query(Channel).filter(Channel.id == body.channel_id).first()
         op = db.query(Operator).filter(Operator.id == body.operator_id).first()
         gen = _gen_new_task_id(db, body.order_date, ch.name if ch else "", op.name if op else "",
-                               body.province, body.city, body.excl_city)
+                               body.province, body.city, body.excl_city, prefix=prefix)
         if gen:
             body.task_id = gen
 
@@ -1582,11 +1593,13 @@ async def import_orders(file: UploadFile = File(...), db: Session = Depends(get_
             else:
                 order_no = r.get("order_no") or _next_order_no(db, order_date)
                 raw_task_id = (r.get("task_id") or "").strip()
+                prefix = _task_id_prefix(up)
                 if raw_task_id:
                     task_id = raw_task_id
-                elif up.name == "新":
+                elif prefix:
                     task_id = _gen_new_task_id(db, order_date, ch.name if ch else "", op.name if op else "",
-                                               province, r.get("city"), r.get("excl_city")) or order_no
+                                               province, r.get("city"), r.get("excl_city"),
+                                               prefix=prefix) or order_no
                 else:
                     task_id = "" if (up.name == "牛") else order_no
                 o = Order(order_no=order_no, customer_id=cust.id, upstream_id=up.id,

@@ -80,7 +80,8 @@ def seed(db):
         ]),
         ("customer", "客户管理", [
             "create:新增", "edit:编辑", "detail:详情", "recharge:充值",
-            "edit_balance:修改余额", "save_rate:保存汇率", "save_price:保存单价", "delete:删除",
+            "edit_balance:修改余额", "save_rate:保存汇率", "save_price:保存单价", "export:导出",
+            "delete:删除",
         ]),
         ("alert", "预警中心", ["handle:处理/充值", "config:触发时间配置"]),
         ("wash", "洗名库", ["import:导入", "batch_delete:批量删除"]),
@@ -148,7 +149,8 @@ def seed(db):
                  ("660009", "虎啸", "downstream", "t.me/huxiao009", "洗名", -3768.96, 0),
                  ("880008", "龙哥", "downstream", "t.me/longge008", "洗名", -7284.20, 0),
                  ("110002", "新甲方", "upstream", "", "", 0, 0),
-                 ("110001", "牛", "upstream", "", "", 0, 0)]
+                 ("110001", "牛", "upstream", "", "", 0, 0),
+                 ("110004", "甲方C", "upstream", "", "", 0, 0)]
     for code, name, ctype, tg, wash, bal, warn in customers:
         c = db.query(Customer).filter(Customer.code == code).first()
         if not c:

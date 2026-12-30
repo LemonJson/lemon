@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { api } from '../api'
+import { api, downloadFile } from '../api'
 import { Modal, Badge, useToast, useConfirm, ClearableInput } from '../components/ui'
 import FilterBar, { buildQuery } from '../components/FilterBar'
 import Pagination from '../components/Pagination'
@@ -93,6 +93,14 @@ export default function Customers() {
     setDetail(r.data); setTab('recharges')
   }
 
+  async function exportCustomers() {
+    try {
+      const qs = buildQuery(filters)
+      await downloadFile('/api/customers/export' + (qs ? '?' + qs : ''))
+      toast('导出成功')
+    } catch (e) { showError(e.message) }
+  }
+
   async function delCustomer(c) {
     if (!(await confirm(`确认删除客户「${c.code} ${c.name}」？`))) return
     try {
@@ -175,6 +183,7 @@ export default function Customers() {
       <div className="toolbar">
         <FilterBar cols={CUST_COLS} filters={filters} setFilters={setFilters} onSearch={search} fieldOptions={{ status: ['启用', '停用'] }} />
         <span className="spacer" />
+        {can('customer:export') && <button className="btn green" onClick={exportCustomers}>导出 Excel</button>}
         {can('customer:create') && <button className="btn primary" onClick={() => { setForm(emptyForm); setFormTab('prices'); setModal('create') }}>+ 新增客户</button>}
       </div>
       <div className="panel">

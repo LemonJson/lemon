@@ -277,7 +277,7 @@ def category_stats(db, date=None):
 
 
 def channel_stats(db, date=None, upstream=None):
-    """按甲方（牛/新）+ 渠道统计某日数据量"""
+    """按甲方（牛/新/甲方C）+ 渠道统计某日数据量"""
     d = _parse_date(date) or _latest_biz_date(db) or date.today()
     q = (db.query(DailyData.upstream, DailyData.channel, func.count(DailyData.id))
          .filter(DailyData.biz_date == d))
@@ -398,10 +398,10 @@ TOOLS = [
         "name": "category_stats", "description": "品类/平台分布：按一级品类、二级品类、平台统计某日数据量。",
         "parameters": {"type": "object", "properties": {"date": {"type": "string"}}, "required": []}}},
     {"type": "function", "function": {
-        "name": "channel_stats", "description": "按甲方（牛/新）+ 渠道统计某日数据量。用于「牛各渠道出了多少」「某天新各渠道数据」类问题。",
+        "name": "channel_stats", "description": "按甲方（牛/新/甲方C）+ 渠道统计某日数据量。用于「牛各渠道出了多少」「某天新各渠道数据」「甲方C各渠道数据」类问题。",
         "parameters": {"type": "object", "properties": {
             "date": {"type": "string", "description": "日期 YYYY-MM-DD"},
-            "upstream": {"type": "string", "description": "甲方名：牛 或 新"}}, "required": []}}},
+            "upstream": {"type": "string", "description": "甲方名：牛、新 或 甲方C"}}, "required": []}}},
     {"type": "function", "function": {
         "name": "profit_detail", "description": "按客户/日期区间查利润明细（营业额、利润、进货量）。用于「最近N天赚了多少」「某客户利润」类问题。",
         "parameters": {"type": "object", "properties": {

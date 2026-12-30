@@ -33,16 +33,18 @@
 
 ## 启动
 ```bash
-# 后端
+# 后端（本地开发用 8001，8000 留给生产/已部署服务）
 cd backend
 pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uvicorn app.main:app --host 0.0.0.0 --port 8001
 
-# 前端（开发）
+# 前端（开发，/api 代理到 127.0.0.1:8001）
 cd frontend
 npm install
 npm run dev
 ```
+
+> 生产环境仍使用 8000：`run.bat` 启动部署包内的 uvicorn 监听 8000。
 
 数据库默认 PostgreSQL（`DATABASE_URL`），可通过环境变量 `.env` 覆盖为 SQLite（`sqlite:///./data/lm.db`）。
 
